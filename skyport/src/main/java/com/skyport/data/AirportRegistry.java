@@ -441,6 +441,42 @@ public class AirportRegistry extends SavedData {
         return airborneTraffic;
     }
 
+    /**
+     * Routes a terrain scan has recently passed, and until when that answer
+     * is trusted.
+     *
+     * The scan runs at every departure, and reaching terrain nobody is near
+     * means loading chunks from disk on the server thread - dozens of them on
+     * a long route. An aircraft looping between two airports unattended paid
+     * that at every gate, for an answer that had not changed since the last
+     * lap. Hills do not move; something built across a route since will be
+     * found when the entry runs out.
+     *
+     * Only clear results are kept. A refusal is something the player is
+     * meant to act on, and should be re-checked the moment they have.
+     * Transient and per world, which is why it lives here: a remembered
+     * answer from another save in the same session would be meaningless.
+     */
+    private final transient Map<Object, Long> clearRoutes = new HashMap<>();
+    private static final long CLEAR_ROUTE_TTL_TICKS = 10 * 60 * 20;
+    private static final int CLEAR_ROUTE_LIMIT = 1024;
+
+    public boolean routeKnownClear(Object route, long now) {
+        Long until = clearRoutes.get(route);
+        if (until == null) return false;
+        if (now < until) return true;
+        clearRoutes.remove(route);
+        return false;
+    }
+
+    public void rememberClearRoute(Object route, long now) {
+        if (clearRoutes.size() >= CLEAR_ROUTE_LIMIT) {
+            clearRoutes.values().removeIf(until -> now >= until);
+            if (clearRoutes.size() >= CLEAR_ROUTE_LIMIT) clearRoutes.clear();
+        }
+        clearRoutes.put(route, now + CLEAR_ROUTE_TTL_TICKS);
+    }
+
     @Override
     public CompoundTag save(CompoundTag tag, HolderLookup.Provider registries) {
         ListTag list = new ListTag();

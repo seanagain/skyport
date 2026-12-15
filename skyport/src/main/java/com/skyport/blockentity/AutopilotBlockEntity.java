@@ -15,6 +15,7 @@ import com.skyport.network.OpenAutopilotPayload;
 import com.skyport.registry.ModBlockEntities;
 import com.skyport.logic.FuelBurn;
 import com.skyport.logic.GroundNetwork;
+import com.skyport.logic.GroundStall;
 import com.skyport.logic.UnattendedPolicy;
 import com.skyport.world.FleetWake;
 import com.skyport.world.FlightChunkLoader;
@@ -430,9 +431,14 @@ public class AutopilotBlockEntity extends BlockEntity implements BlockEntitySubL
     /** Distance to the current waypoint on the previous steering pass, for
      *  spotting one that was flown straight past - see steerCraftTowards. */
     private double lastWaypointDistance = Double.MAX_VALUE;
-    /** Chunks this plane is currently force-loading. Transient: tickets do
-     *  not survive a restart, and neither should our record of them. */
+    /** Chunks this plane is currently force-loading. Transient, and the
+     *  tickets themselves are made to match: NeoForge would otherwise restore
+     *  them on the next boot with nothing left that knows to release them.
+     *  See FlightChunkLoader#dropRestoredTickets. */
     private final transient Set<ChunkPos> heldChunks = new HashSet<>();
+    /** Whether a taxiing aircraft has stopped getting anywhere - see
+     *  GroundStall and the chunk-follow step in runFlightLogic. */
+    private final transient GroundStall groundStall = new GroundStall();
     /** Extra altitude currently being flown to stay clear of other traffic. */
     private transient int currentSeparationOffset = 0;
     /** Whether this plane has been cleared past the hold point for the leg
@@ -496,7 +502,39 @@ public class AutopilotBlockEntity extends BlockEntity implements BlockEntitySubL
     // telemetry; this is the value a real contraption's rotation would be
     // driven from once movement is wired up.
     private float pitchDegrees = 0;
+
+    /**
+     * Game ticks this aircraft has run its flight logic on - one per tick,
+     * however many times that tick called it.
+     *
+     * runFlightLogic is driven by sable$physicsTick, which fires once per
+     * physics SUBSTEP, and Sable's default is two substeps a tick. Counting
+     * calls meant every interval below ran at whatever rate the substep
+     * setting happened to be: on the default, the pushback timeout and the
+     * wait behind a parked aircraft were half as long as written, the
+     * unattended allowance drained twice as fast, and the roster, heartbeat
+     * and chunk bubble were all redone twice a tick for nothing. Counting
+     * ticks makes every constant here mean what it says on any setting.
+     */
     private int tickCounter = 0;
+    /** Game time of the pass that last advanced tickCounter. Compared for
+     *  equality only, so the starting value cannot overflow anything. */
+    private transient long lastLogicGameTime = Long.MIN_VALUE;
+    /** True on the first runFlightLogic pass of a game tick, false on the
+     *  substeps after it. Steering runs on every pass; bookkeeping on this
+     *  one only. */
+    private transient boolean firstPassThisTick = true;
+    /** The chunk the loaded bubble was last centred on - see the chunk-follow
+     *  step in runFlightLogic. */
+    @org.jetbrains.annotations.Nullable
+    private transient ChunkPos followCentre;
+    private transient int followRadius = -1;
+
+    /** Once every `ticks` game ticks, on the first pass of the tick - so a
+     *  periodic report is said once, not once per physics substep. */
+    private boolean every(int ticks) {
+        return firstPassThisTick && tickCounter % ticks == 0;
+    }
 
     /**
      * The tick this aircraft entered its current state, for the phases that
@@ -1102,9 +1140,33 @@ public class AutopilotBlockEntity extends BlockEntity implements BlockEntitySubL
         message(player, reason);
     }
 
+    /**
+     * A leg was refused - stop.
+     *
+     * From idle that is only a matter of staying idle. But this is also how
+     * an aircraft leaves a gate on its own, and how it replans in flight, and
+     * there it already holds things: a parked bubble of force-loaded chunks,
+     * its place on the tower roster, sometimes clearances. Dropping straight
+     * to IDLE without letting go of them was a leak - an idle autopilot never
+     * ticks again, so nothing was ever going to release them. One aircraft
+     * running dry at a gate on an unattended loop kept its chunks loaded
+     * until the server restarted, and stayed on the tower's map as a parked
+     * aircraft that was really switched off.
+     */
+    private void abandonLeg(boolean wasEngaged) {
+        if (wasEngaged) {
+            disengage();
+        } else {
+            setState(FlightState.IDLE);
+        }
+    }
+
     private void engageCurrentLeg(ServerLevel serverLevel, BlockPos reference,
                                   @org.jetbrains.annotations.Nullable ServerPlayer player) {
         engageRefusal = null;
+        // Departing from a gate or replanning in flight comes through here as
+        // well as a first engage. See abandonLeg for why that matters.
+        boolean wasEngaged = state != FlightState.IDLE;
         // Note what this deliberately does NOT use: this block entity's own
         // getBlockPos() and getLevel().
         //
@@ -1129,11 +1191,11 @@ public class AutopilotBlockEntity extends BlockEntity implements BlockEntitySubL
         AirportLayout target = destinationAirportId() == null ? null
                 : AirportRegistry.get(serverLevel).byId(destinationAirportId()).orElse(null);
         if (target != null && !destinationIsUsable(target)) {
-            setState(FlightState.IDLE);
+            abandonLeg(wasEngaged);
             return;
         }
         if (target != null && !routeIsFlyable(serverLevel, reference, target)) {
-            setState(FlightState.IDLE);
+            abandonLeg(wasEngaged);
             return;
         }
 
@@ -1144,7 +1206,7 @@ public class AutopilotBlockEntity extends BlockEntity implements BlockEntitySubL
         fuelContainers = null;
         if (!hasPower(serverLevel.getGameTime())) {
             refuse(powerMissingReason());
-            setState(FlightState.IDLE);
+            abandonLeg(wasEngaged);
             return;
         }
         hasPowerNow = true;
@@ -1190,6 +1252,7 @@ public class AutopilotBlockEntity extends BlockEntity implements BlockEntitySubL
                             where, nearest.description(),
                             nearest.pos().getX(), nearest.pos().getZ(), nearest.distance()));
                 }
+                abandonLeg(wasEngaged);
                 return;
             }
             this.originAirportId = origin.id();
@@ -1413,13 +1476,25 @@ public class AutopilotBlockEntity extends BlockEntity implements BlockEntitySubL
     private void runFlightLogic(ServerLevel serverLevel) {
         if (simulatedPosition == null) return;
 
-        // Before the state switch, so the answering note lands whatever the
-        // aircraft went on to do - including a final arrival, which leaves
-        // the state machine idle and would otherwise swallow it.
-        tickUnattendedAllowance(serverLevel);
-        tickArrivalChime(serverLevel);
+        // One tick of bookkeeping per game tick - see tickCounter.
+        long gameTime = serverLevel.getGameTime();
+        firstPassThisTick = gameTime != lastLogicGameTime;
+        if (firstPassThisTick) {
+            lastLogicGameTime = gameTime;
+            tickCounter++;
+            // Before the state switch, so the answering note lands whatever
+            // the aircraft went on to do - including a final arrival, which
+            // leaves the state machine idle and would otherwise swallow it.
+            tickUnattendedAllowance(serverLevel);
+            tickArrivalChime(serverLevel);
+        }
 
         if (state == FlightState.WAITING) {
+            // The brake is physics, so it goes on every substep; everything
+            // else about waiting at a gate is once a tick.
+            applyParkingBrake();
+            if (!firstPassThisTick) return;
+
             // Parked at a gate: stop holding the world open. A stationary
             // aircraft has nothing to fly into, and a long gate wait - or a
             // PLAYER condition nobody comes to satisfy - would otherwise pin
@@ -1446,9 +1521,7 @@ public class AutopilotBlockEntity extends BlockEntity implements BlockEntitySubL
                 // that had flown three legs unattended would park, release its
                 // chunks, and sit there until someone came looking - so a loop
                 // never actually looped unless a player followed it round.
-                FlightChunkLoader.follow(serverLevel, planeId(),
-                        new ChunkPos(BlockPos.containing(simulatedPosition)), heldChunks,
-                        SkyportConfig.parkedChunkRadius);
+                holdBubble(serverLevel, SkyportConfig.parkedChunkRadius);
             } else {
                 releaseChunks();
                 // Parked, so nothing of ours holds this patch open any more.
@@ -1459,7 +1532,6 @@ public class AutopilotBlockEntity extends BlockEntity implements BlockEntitySubL
                         serverLevel.dimension().location().toString(),
                         new ChunkPos(BlockPos.containing(simulatedPosition)));
             }
-            applyParkingBrake();
             tickWaiting(serverLevel);
             return;
         }
@@ -1542,7 +1614,7 @@ public class AutopilotBlockEntity extends BlockEntity implements BlockEntitySubL
                             + "taxiway junction is unreachable. Taxiing out from here instead.");
                     joinPoint = null;
                     setState(FlightState.TAXI_OUT);
-                } else if (tickCounter % 100 == 0) {
+                } else if (every(100)) {
                     note("Pushing back to " + back.getX() + ", " + back.getZ() + ".");
                 }
             }
@@ -1559,13 +1631,13 @@ public class AutopilotBlockEntity extends BlockEntity implements BlockEntitySubL
                 // hold point included - there's nowhere to pass, so a second
                 // plane pushing back would just queue into the first.
                 if (origin != null && !claimTaxiway(serverLevel, origin)) {
-                    if (tickCounter % 100 == 0) note("Holding at the gate - taxiway occupied.");
+                    if (every(100)) note("Holding at the gate - taxiway occupied.");
                     break;
                 }
 
                 if (holdShort == null) {
                     if (origin != null && !claimTraffic(serverLevel, origin)) {
-                        if (tickCounter % 100 == 0) note("Holding at the gate - airport busy.");
+                        if (every(100)) note("Holding at the gate - airport busy.");
                         break;
                     }
                 } else if (!clearedPastHoldShort) {
@@ -1596,7 +1668,7 @@ public class AutopilotBlockEntity extends BlockEntity implements BlockEntitySubL
                             // crossingHoldLine.
                             crossingHoldLine = holdTarget;
                             note("Cleared to line up.");
-                        } else if (tickCounter % 100 == 0) {
+                        } else if (every(100)) {
                             note("Holding short - runway in use.");
                         }
                     });
@@ -1710,7 +1782,7 @@ public class AutopilotBlockEntity extends BlockEntity implements BlockEntitySubL
                     BlockPos standoff = new BlockPos(
                             pad.getX() + HOVER_STANDOFF_BLOCKS, cruiseAltitude(), pad.getZ());
                     applyMotionTowards(standoff);
-                    if (tickCounter % HOVER_RECHECK_INTERVAL_TICKS == 0
+                    if (every(HOVER_RECHECK_INTERVAL_TICKS)
                             && claimDestinationPad(serverLevel, destination)) {
                         note("Pad clear - descending.");
                         setState(FlightState.VERTICAL_DESCENT);
@@ -1848,6 +1920,10 @@ public class AutopilotBlockEntity extends BlockEntity implements BlockEntitySubL
             default -> { }
         }
 
+        // Everything below is bookkeeping, and once a tick is plenty - see
+        // tickCounter. The steering above is what needs every substep.
+        if (!firstPassThisTick) return;
+
         // Publish our position for other planes' separation checks, and work
         // out whether we're the one that has to give way.
         AirportRegistry registry = AirportRegistry.get(serverLevel);
@@ -1870,27 +1946,71 @@ public class AutopilotBlockEntity extends BlockEntity implements BlockEntitySubL
 
         if (!airborne) {
             currentSeparationOffset = 0;
-        } else if (tickCounter % SEPARATION_CHECK_INTERVAL_TICKS == 0) {
+        } else if (every(SEPARATION_CHECK_INTERVAL_TICKS)) {
             currentSeparationOffset = separationOffset(serverLevel);
         }
 
         // Drag the loaded-chunk bubble along with the plane, so it doesn't
         // fly into unloaded world and freeze - see FlightChunkLoader.
-        if (tickCounter % CHUNK_FOLLOW_INTERVAL_TICKS == 0) {
-            // Airborne aircraft always hold their bubble, whatever the
-            // unattended clock says - see UnattendedPolicy. Letting it run out
-            // here stopped the aircraft being simulated wherever it happened
-            // to be, which is how one ended up asleep over a VOR. The bound
-            // lives at the gate now, where waiting costs nothing.
-            FlightChunkLoader.follow(serverLevel, planeId(),
-                    new ChunkPos(BlockPos.containing(simulatedPosition)), heldChunks);
-            // Moving under our own bubble now, so hand back any wake ticket
-            // that got us started. It has done its job, and leaving it to
-            // time out keeps a second patch of world open at the airport this
-            // aircraft has already left. The wake WINDOW outlives the ticket
-            // on purpose - see FleetWake.claimWake - so this does not put the
-            // aircraft straight back to being unattended.
-            FleetWake.release(serverLevel.getServer(), planeId());
+        //
+        // Moved the moment the aircraft crosses into a new chunk, not only on
+        // a timer. Sable stops simulating a craft as soon as any chunk its
+        // box (plus up to twenty blocks of travel ahead) touches is out of
+        // ticking range, and a once-a-second refresh let anything faster than
+        // about thirty blocks a second - well inside the cruise speed range -
+        // run off the edge of its own bubble between refreshes. Checking
+        // which chunk it is in costs nothing; the tickets only change when
+        // that does.
+        ChunkPos centre = new ChunkPos(BlockPos.containing(simulatedPosition));
+        boolean taxiing = isTaxiing();
+        // Taxiing is slow enough that the parked radius covers it: a
+        // flying-sized bubble around an aircraft doing walking pace keeps
+        // four times the world ticking for nothing.
+        int radius = taxiing
+                ? Math.min(SkyportConfig.parkedChunkRadius, SkyportConfig.chunkRadius)
+                : SkyportConfig.chunkRadius;
+        if (every(CHUNK_FOLLOW_INTERVAL_TICKS) || !centre.equals(followCentre) || radius != followRadius) {
+            if (taxiing && groundStalled(serverLevel)) {
+                // Stuck on the ground with nobody about. Unlike a flight,
+                // nothing says this ends, and its bubble was keeping a patch
+                // of the world ticking for as long as it sat there. On the
+                // ground is somewhere it can safely wait, so let go and wait
+                // to be found - a player coming near or the tower waking it
+                // clears the stall on the next pass.
+                if (!heldChunks.isEmpty()) {
+                    releaseChunks();
+                    // Its clearances too. Left held, every aircraft behind it
+                    // queues for one that is not coming - and while anything
+                    // else keeps it loaded it goes on heartbeating, so the
+                    // lease never lapses on its own.
+                    releaseApproach();
+                    message("Not getting anywhere taxiing, with nobody nearby - "
+                            + "stopping here until someone comes to look.");
+                }
+                // Asked again on the periodic pass or when it next moves
+                // chunk, not every tick it sits here. Whichever pass finds it
+                // attended again is one holdBubble does not skip - periodic
+                // or moved - so the whole bubble comes straight back.
+                followCentre = centre;
+                followRadius = radius;
+            } else {
+                if (!taxiing) groundStall.reset();
+                // Airborne aircraft always hold their bubble, whatever the
+                // unattended clock says - see UnattendedPolicy. Letting it run
+                // out here stopped the aircraft being simulated wherever it
+                // happened to be, which is how one ended up asleep over a
+                // VOR. The bound lives at the gate now, where waiting costs
+                // nothing.
+                holdBubble(serverLevel, radius);
+                // Moving under our own bubble now, so hand back any wake
+                // ticket that got us started. It has done its job, and leaving
+                // it to time out keeps a second patch of world open at the
+                // airport this aircraft has already left. The wake WINDOW
+                // outlives the ticket on purpose - see FleetWake.claimWake -
+                // so this does not put the aircraft straight back to being
+                // unattended.
+                FleetWake.release(serverLevel.getServer(), planeId());
+            }
         }
 
         // Power, once a second of world time. Both the cadence and the fuel
@@ -1919,9 +2039,26 @@ public class AutopilotBlockEntity extends BlockEntity implements BlockEntitySubL
             }
         }
 
-        if (++tickCounter % TELEMETRY_INTERVAL_TICKS == 0) {
+        if (every(TELEMETRY_INTERVAL_TICKS)) {
             sendTelemetry(serverLevel.getServer());
         }
+    }
+
+    /**
+     * Hold a bubble of `radius` chunks around the aircraft, re-issuing tickets
+     * only when it has moved chunk or changed size, plus a periodic refresh
+     * so a config change still takes effect on an aircraft that is not
+     * moving. FlightChunkLoader.follow builds the whole wanted set each call,
+     * and a parked aircraft calling it every tick was doing that twenty
+     * times a second to arrive at the answer it already had.
+     */
+    private void holdBubble(ServerLevel serverLevel, int radius) {
+        ChunkPos centre = new ChunkPos(BlockPos.containing(simulatedPosition));
+        boolean unchanged = centre.equals(followCentre) && radius == followRadius;
+        if (unchanged && tickCounter % CHUNK_FOLLOW_INTERVAL_TICKS != 0) return;
+        FlightChunkLoader.follow(serverLevel, planeId(), centre, heldChunks, radius);
+        followCentre = centre;
+        followRadius = radius;
     }
 
     private void arrive() {
@@ -2026,7 +2163,7 @@ public class AutopilotBlockEntity extends BlockEntity implements BlockEntitySubL
                     || (entry.waitSeconds() > 0 && timeUp);
         };
         if (!ready) {
-            if (++tickCounter % TELEMETRY_INTERVAL_TICKS == 0) sendTelemetry(serverLevel.getServer());
+            if (every(TELEMETRY_INTERVAL_TICKS)) sendTelemetry(serverLevel.getServer());
             return;
         }
 
@@ -2036,7 +2173,7 @@ public class AutopilotBlockEntity extends BlockEntity implements BlockEntitySubL
         // a gate is somewhere an aeroplane can wait indefinitely for nothing.
         // Being near refills the clock, so an attended aircraft never sees it.
         if (!UnattendedPolicy.mayDepart(SkyportConfig.keepParkedLoaded, unattendedTicksLeft)) {
-            if (tickCounter % UNATTENDED_REPORT_TICKS == 0) {
+            if (every(UNATTENDED_REPORT_TICKS)) {
                 note("Out of unattended time - holding at the gate until someone comes by.");
             }
             return;
@@ -2722,8 +2859,8 @@ public class AutopilotBlockEntity extends BlockEntity implements BlockEntitySubL
             // so say so rather than queue behind it until the world ends.
             if (tickCounter - blockedSinceTick < PROXIMITY_MAX_WAIT_TICKS) {
                 speed = 0;
-                if (tickCounter % PROXIMITY_REPORT_TICKS == 0) note("Holding - aircraft ahead.");
-            } else if (tickCounter % PROXIMITY_REPORT_TICKS == 0) {
+                if (every(PROXIMITY_REPORT_TICKS)) note("Holding - aircraft ahead.");
+            } else if (every(PROXIMITY_REPORT_TICKS)) {
                 message("Something is parked in the way and has not moved - going around it. "
                         + "If nothing is there, the tower is showing an aircraft that has gone.");
             }
@@ -2978,6 +3115,28 @@ public class AutopilotBlockEntity extends BlockEntity implements BlockEntitySubL
                 || state == FlightState.HOVERING;
     }
 
+    /** Moving about on the ground between a gate and a runway - the phases
+     *  where an aircraft holds chunks but nothing guarantees it gets
+     *  anywhere. The takeoff roll is left out: it is short, fast, and ends
+     *  in the air. */
+    private boolean isTaxiing() {
+        return state == FlightState.PUSHBACK
+                || state == FlightState.TAXI_OUT
+                || state == FlightState.TAXI_IN;
+    }
+
+    /** See GroundStall. Somebody nearby, or a tower wake still running,
+     *  counts as attended. */
+    private boolean groundStalled(ServerLevel serverLevel) {
+        boolean attended = serverLevel.getNearestPlayer(
+                simulatedPosition.x, simulatedPosition.y, simulatedPosition.z,
+                UNATTENDED_PLAYER_RADIUS, false) != null
+                || FleetWake.isWoken(serverLevel.getServer(), planeId());
+        return groundStall.update(simulatedPosition.x, simulatedPosition.z,
+                serverLevel.getGameTime(), attended,
+                SkyportConfig.groundStallMinutes * 60L * 20L);
+    }
+
     private boolean isGroundState() {
         return state == FlightState.PUSHBACK
                 || state == FlightState.TAXI_OUT
@@ -3147,7 +3306,7 @@ public class AutopilotBlockEntity extends BlockEntity implements BlockEntitySubL
         // one error term is swinging sign every reading, that axis is
         // ringing, and if the step length is jumping around then the loop is
         // being asked at a rate it cannot damp.
-        if (onGround && SkyportConfig.telemetry && tickCounter % 20 == 0) {
+        if (onGround && SkyportConfig.telemetry && every(20)) {
             // noseYaw and targetYaw are logged separately, not just their
             // difference, because the difference is what is behaving
             // impossibly: the craft rotates steadily and the error does not
@@ -3578,6 +3737,11 @@ public class AutopilotBlockEntity extends BlockEntity implements BlockEntitySubL
     private record RouteScan(boolean clear, int blockedAtY, BlockPos blockedNear, int clearAbove,
                              boolean partial) {}
 
+    /** Identifies a route for the clear-route memory: where it starts, to the
+     *  chunk, then every point it flies over, at what height. */
+    private record RouteKey(String dimension, int altitude, int fromChunkX, int fromChunkZ,
+                            List<BlockPos> rest) {}
+
     /**
      * Is the cruise altitude band clear the whole way there?
      *
@@ -3635,12 +3799,20 @@ public class AutopilotBlockEntity extends BlockEntity implements BlockEntitySubL
                 // a budget: past it the scan reads chunks that happen to be
                 // loaded and reports itself as partial rather than stalling
                 // the tick to be thorough.
-                boolean mayGenerate = budget.mayGenerate();
-                chunk = serverLevel.getChunk(SectionPos.blockToSectionCoord(x),
-                        SectionPos.blockToSectionCoord(z),
-                        ChunkStatus.SURFACE, mayGenerate);
+                //
+                // Only a chunk that has to be fetched is charged to it. This
+                // used to charge every chunk read while budget remained,
+                // including ones already sitting in memory - free to read -
+                // so a route that started over loaded ground spent its budget
+                // there and then skipped the unloaded stretch it was for.
+                int chunkX = SectionPos.blockToSectionCoord(x);
+                int chunkZ = SectionPos.blockToSectionCoord(z);
+                chunk = serverLevel.getChunk(chunkX, chunkZ, ChunkStatus.SURFACE, false);
+                if (chunk == null && budget.mayGenerate()) {
+                    chunk = serverLevel.getChunk(chunkX, chunkZ, ChunkStatus.SURFACE, true);
+                    budget.spent();
+                }
                 if (chunk == null) partial = true;
-                else if (mayGenerate) budget.spent();
             }
             if (chunk == null) continue;
 
@@ -3691,8 +3863,21 @@ public class AutopilotBlockEntity extends BlockEntity implements BlockEntitySubL
         route.add(from);
         route.addAll(vorPositionsAhead(serverLevel));
         route.add(AirportSummary.of(destination).position());
+
+        // Already passed recently - see AirportRegistry#rememberClearRoute.
+        // Keyed on the chunk it starts from rather than the exact block, so
+        // an aircraft that parks a block or two off where it did last lap is
+        // still recognised as flying the same route.
+        AirportRegistry registry = AirportRegistry.get(serverLevel);
+        long now = serverLevel.getGameTime();
+        RouteKey key = new RouteKey(serverLevel.dimension().location().toString(), cruiseAltitude(),
+                SectionPos.blockToSectionCoord(from.getX()), SectionPos.blockToSectionCoord(from.getZ()),
+                List.copyOf(route.subList(1, route.size())));
+        if (registry.routeKnownClear(key, now)) return true;
+
         RouteScan scan = scanLegs(serverLevel, route, cruiseAltitude());
         if (scan.clear()) {
+            registry.rememberClearRoute(key, now);
             // Let it go, but don't pretend the route was checked end to end -
             // silently approving an unverified route is how a plane ends up
             // inside a hill the scan never looked at.
@@ -3822,7 +4007,7 @@ public class AutopilotBlockEntity extends BlockEntity implements BlockEntitySubL
      */
     private void holdForMissingPad(AirportLayout destination) {
         climbVertically(cruiseAltitude());
-        if (tickCounter % MISSING_FACILITY_REPEAT_TICKS == 0) {
+        if (every(MISSING_FACILITY_REPEAT_TICKS)) {
             message("No landing pad at " + destination.displayName()
                     + " - holding. Draw a pad there, or send this craft somewhere else.");
         }
@@ -4122,6 +4307,10 @@ public class AutopilotBlockEntity extends BlockEntity implements BlockEntitySubL
      *  block is removed - a plane that vanished while holding tickets would
      *  pin that patch of world open for the rest of the session. */
     private void releaseChunks() {
+        // Forget where the bubble was, so the next holdBubble re-issues it
+        // rather than deciding nothing has changed.
+        followCentre = null;
+        followRadius = -1;
         if (heldChunks.isEmpty() || planeId == null) return;
         ServerLevel serverLevel = level instanceof ServerLevel direct ? direct
                 : (activeSubLevel != null && activeSubLevel.getLevel() instanceof ServerLevel parent ? parent : null);
@@ -4318,7 +4507,7 @@ public class AutopilotBlockEntity extends BlockEntity implements BlockEntitySubL
         if (takeoffHoldTicks < TAKEOFF_MAX_HOLD_TICKS
                 && (takeoffHoldTicks < TAKEOFF_MIN_HOLD_TICKS
                     || alignmentFactor(centreline) < TAKEOFF_ALIGNMENT_THRESHOLD)) {
-            takeoffHoldTicks++;
+            if (firstPassThisTick) takeoffHoldTicks++; // ticks, not substeps
             flyHeading(centreline, 0); // hold still, but keep turning onto the heading
             return;
         }
@@ -4486,7 +4675,7 @@ public class AutopilotBlockEntity extends BlockEntity implements BlockEntitySubL
                 // taxiway it is blocking.
                 String replacement = layout.gates().keySet().stream().findFirst().orElse(null);
                 if (replacement == null) {
-                    if (tickCounter % MISSING_FACILITY_REPEAT_TICKS == 0) {
+                    if (every(MISSING_FACILITY_REPEAT_TICKS)) {
                         message(layout.displayName() + " has no gates - nowhere to park.");
                     }
                     return List.of();
@@ -4581,7 +4770,7 @@ public class AutopilotBlockEntity extends BlockEntity implements BlockEntitySubL
         // sits well below the aircraft, the figure is rejected as nonsense,
         // and the fallback quietly aims the landing at ground level again,
         // which is the fault it was added to fix. One line says which.
-        if (SkyportConfig.telemetry && tickCounter % 20 == 0) {
+        if (SkyportConfig.telemetry && every(20)) {
             Skyport.LOGGER.info("[land] {} centreY={} boxY={}..{} lift={} used={}",
                     callsign(),
                     String.format("%.2f", simulatedPosition.y),

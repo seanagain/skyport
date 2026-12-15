@@ -145,6 +145,24 @@ public class ModNetworking {
     // ---- access ----
 
     /**
+     * The block entity at a position a client named, if that chunk is
+     * already loaded - and null rather than loading it if not.
+     *
+     * Level#getBlockEntity loads the chunk it is asked about, synchronously
+     * on the server thread, generating it if it has never existed. Every
+     * position here comes off the network, so a client could name anywhere
+     * at all and have the server stop to build it. Nobody legitimately acts
+     * on a block in an unloaded chunk - the screen that sends these was
+     * opened on a block that was loaded - so refusing costs nothing. Not a
+     * distance check, deliberately: a block mounted on a craft lives at
+     * plot coordinates nowhere near the player using it.
+     */
+    @org.jetbrains.annotations.Nullable
+    private static BlockEntity loadedBlockEntity(net.minecraft.world.level.Level level, BlockPos pos) {
+        return level.isLoaded(pos) ? level.getBlockEntity(pos) : null;
+    }
+
+    /**
      * Find the block this packet names and check the sender may act on it.
      * Returns null - and says why in chat - if they may not.
      *
@@ -153,7 +171,7 @@ public class ModNetworking {
      * nothing, and this is what makes that true without a second check.
      */
     private static <T extends Lockable> T authorised(ServerPlayer player, BlockPos pos, Class<T> type) {
-        BlockEntity blockEntity = player.level().getBlockEntity(pos);
+        BlockEntity blockEntity = loadedBlockEntity(player.level(), pos);
         if (!type.isInstance(blockEntity)) return null;
 
         T target = type.cast(blockEntity);
@@ -253,7 +271,7 @@ public class ModNetworking {
     private static void handleLockRequest(LockRequestPayload payload, IPayloadContext context) {
         context.enqueueWork(() -> {
             ServerPlayer player = (ServerPlayer) context.player();
-            if (!(player.level().getBlockEntity(payload.pos()) instanceof Lockable lockable)) return;
+            if (!(loadedBlockEntity(player.level(), payload.pos()) instanceof Lockable lockable)) return;
             BlockLock lock = lockable.skyportLock();
 
             if (!AccessControl.mayAdminister(player, lock)) {
@@ -280,7 +298,7 @@ public class ModNetworking {
     private static void handlePasscode(PasscodePayload payload, IPayloadContext context) {
         context.enqueueWork(() -> {
             ServerPlayer player = (ServerPlayer) context.player();
-            if (!(player.level().getBlockEntity(payload.pos()) instanceof Lockable lockable)) return;
+            if (!(loadedBlockEntity(player.level(), payload.pos()) instanceof Lockable lockable)) return;
             BlockLock lock = lockable.skyportLock();
 
             if (payload.setting()) {
@@ -352,7 +370,7 @@ public class ModNetworking {
         context.enqueueWork(() -> {
             ServerPlayer player = (ServerPlayer) context.player();
             if (!(player.level() instanceof ServerLevel serverLevel)) return;
-            if (!(serverLevel.getBlockEntity(payload.stationPos())
+            if (!(loadedBlockEntity(serverLevel, payload.stationPos())
                     instanceof AirportStationBlockEntity station)) {
                 return;
             }

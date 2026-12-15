@@ -7,10 +7,13 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
+import net.minecraft.core.BlockPos;
 import net.neoforged.neoforge.common.world.chunk.RegisterTicketControllersEvent;
 import net.neoforged.neoforge.common.world.chunk.TicketController;
+import net.neoforged.neoforge.common.world.chunk.TicketHelper;
 
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 
@@ -40,13 +43,49 @@ public final class FlightChunkLoader {
 
 
     public static final TicketController CONTROLLER =
-            new TicketController(ResourceLocation.fromNamespaceAndPath(Skyport.MOD_ID, "flight"));
+            new TicketController(ResourceLocation.fromNamespaceAndPath(Skyport.MOD_ID, "flight"),
+                    (level, helper) -> dropRestoredTickets("flight", level, helper));
 
     private FlightChunkLoader() { }
 
     @SubscribeEvent
     static void register(RegisterTicketControllersEvent event) {
         event.register(CONTROLLER);
+    }
+
+    /**
+     * Throw away every ticket NeoForge restored for us from the last session.
+     *
+     * Tickets issued through a TicketController are persistent: NeoForge
+     * writes them into the level's forced-chunk data and puts them all back
+     * on the next boot. The autopilot's record of what it holds does NOT
+     * survive (it is a transient field), so a restored ticket is one nothing
+     * knows about and nothing will ever release. Every restart that caught an
+     * aircraft mid-leg left its bubble behind, permanently - a 5x5 patch of
+     * ticking world at whatever spot the aircraft happened to be passing when
+     * the server went down, long after the aircraft itself had moved on.
+     *
+     * Dropping them all is safe because nothing depends on them. Aircraft
+     * that were airborne are put back in the air by FleetWake.resumeAirborne
+     * on server start, from the roster rather than from stale tickets, and
+     * from then on each one issues and releases its own bubble as normal.
+     * Used by FleetWake's controller too, whose expiry bookkeeping is just as
+     * transient.
+     */
+    static void dropRestoredTickets(String which, ServerLevel level, TicketHelper helper) {
+        int owners = 0;
+        for (UUID owner : List.copyOf(helper.getEntityTickets().keySet())) {
+            helper.removeAllTickets(owner);
+            owners++;
+        }
+        for (BlockPos owner : List.copyOf(helper.getBlockTickets().keySet())) {
+            helper.removeAllTickets(owner);
+            owners++;
+        }
+        if (owners > 0) {
+            Skyport.LOGGER.info("Dropped leftover {} chunk tickets for {} aircraft in {} from the last session",
+                    which, owners, level.dimension().location());
+        }
     }
 
     /**

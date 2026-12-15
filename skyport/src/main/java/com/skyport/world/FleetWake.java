@@ -48,8 +48,13 @@ import java.util.UUID;
 @EventBusSubscriber(modid = Skyport.MOD_ID)
 public final class FleetWake {
 
+    /** Restored tickets are dropped on load - see
+     *  FlightChunkLoader#dropRestoredTickets. The expiry for each one lives
+     *  in ACTIVE, which is memory only, so a ticket that survived a restart
+     *  would never expire. */
     public static final TicketController CONTROLLER =
-            new TicketController(ResourceLocation.fromNamespaceAndPath(Skyport.MOD_ID, "fleet_wake"));
+            new TicketController(ResourceLocation.fromNamespaceAndPath(Skyport.MOD_ID, "fleet_wake"),
+                    (level, helper) -> FlightChunkLoader.dropRestoredTickets("fleet_wake", level, helper));
 
     /** One wake ticket: which chunk, in which level, and when to drop it. */
     private record Waking(ResourceKey<Level> dimension, ChunkPos chunk, UUID planeId, long expiresAtTick) { }
@@ -150,6 +155,13 @@ public final class FleetWake {
      */
     private static final java.util.Map<UUID, Long> GRANTED = new java.util.HashMap<>();
 
+    /** Is a wake window open for this aircraft? Somebody asked for it, which
+     *  counts as attending it - see AutopilotBlockEntity's ground stall. */
+    public static boolean isWoken(MinecraftServer server, UUID planeId) {
+        Long until = WOKEN_UNTIL.get(planeId);
+        return until != null && server.overworld().getGameTime() < until;
+    }
+
     /**
      * Claim the unattended allowance an open wake window owes this aircraft,
      * once.
@@ -226,6 +238,21 @@ public final class FleetWake {
     @SubscribeEvent
     static void onServerStarted(ServerStartedEvent event) {
         resumeAirborne(event.getServer());
+    }
+
+    /**
+     * Forget every wake on the way out. All of this is static, and in single
+     * player the same game goes on to open another world - which would then
+     * inherit this one's wake windows and go on issuing ticket removals
+     * against its levels for chunks it never had. The tickets themselves are
+     * dropped on the next load anyway; see FlightChunkLoader#dropRestoredTickets.
+     */
+    @SubscribeEvent
+    static void onServerStopped(net.neoforged.neoforge.event.server.ServerStoppedEvent event) {
+        ACTIVE.clear();
+        WOKEN_UNTIL.clear();
+        GRANTED.clear();
+        PENDING.clear();
     }
 
     /**

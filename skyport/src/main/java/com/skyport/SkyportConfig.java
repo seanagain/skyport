@@ -98,6 +98,22 @@ public final class SkyportConfig {
                      "for a few minutes.")
             .defineInRange("performance.parkedChunkRadius", 1, 0, 3);
 
+    public static final ModConfigSpec.IntValue GROUND_STALL_MINUTES = SERVER
+            .comment("How long a taxiing aircraft may go without getting anywhere before it",
+                     "lets go of its chunks, in minutes.",
+                     "",
+                     "Taxiing holds a bubble of ticking chunks open just like flying does, but",
+                     "unlike a flight nothing guarantees it ends: an aircraft that cannot",
+                     "reach its next taxi node sits there indefinitely, and so does everything",
+                     "it keeps loaded around it. After this long with no progress and no",
+                     "player within about 128 blocks, it releases its chunks and any",
+                     "clearances it holds, and waits where it is to be found. A player coming",
+                     "near, or the tower waking it, picks it straight back up.",
+                     "",
+                     "Only taxiing counts. An aircraft in the air always finishes its leg.",
+                     "0 disables the check.")
+            .defineInRange("performance.groundStallMinutes", 10, 0, 240);
+
     public static final ModConfigSpec.BooleanValue WAKE_ON_ATC_OPEN = SERVER
             .comment("Opening the ATC block wakes EVERY sleeping aircraft on the server.",
                      "",
@@ -323,6 +339,7 @@ public final class SkyportConfig {
     public static int chunkRadius = 2;
     public static boolean keepParkedLoaded = false;
     public static int parkedChunkRadius = 1;
+    public static int groundStallMinutes = 10;
     public static boolean wakeOnAtcOpen = false;
     public static int terrainMemoryLimit = 200_000;
     public static int fleetWakeMinutes = 10;
@@ -348,6 +365,7 @@ public final class SkyportConfig {
         chunkRadius = CHUNK_RADIUS.get();
         keepParkedLoaded = KEEP_PARKED_LOADED.get();
         parkedChunkRadius = PARKED_CHUNK_RADIUS.get();
+        groundStallMinutes = GROUND_STALL_MINUTES.get();
         wakeOnAtcOpen = WAKE_ON_ATC_OPEN.get();
         fleetWakeMinutes = FLEET_WAKE_MINUTES.get();
         unattendedMinutes = UNATTENDED_MINUTES.get();

@@ -84,8 +84,14 @@ public class AtcBlockEntity extends BlockEntity implements BlockEntitySubLevelAc
         for (AirportLayout airport : List.copyOf(registry.all())) {
             BlockPos station = airport.stationPos();
             if (station.equals(BlockPos.ZERO)) continue; // predates position stamping
-            if (!serverLevel.isLoaded(station)) continue;
-            if (!(serverLevel.getBlockEntity(station) instanceof AirportStationBlockEntity)) {
+            // Looked for in the airport's OWN dimension. This used to check
+            // the tower's - so opening a tower in the Overworld looked for a
+            // Nether airport's station at the same coordinates in the
+            // Overworld, found nothing there, and deleted a perfectly good
+            // airport along with its whole drawn layout.
+            ServerLevel home = serverLevel.getServer().getLevel(airport.dimension());
+            if (home == null || !home.isLoaded(station)) continue;
+            if (!(home.getBlockEntity(station) instanceof AirportStationBlockEntity)) {
                 registry.remove(airport.id());
             }
         }
