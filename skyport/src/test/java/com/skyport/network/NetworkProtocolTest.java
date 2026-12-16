@@ -29,7 +29,7 @@ import static org.junit.jupiter.api.Assertions.fail;
  * What makes a server-only update safe is that this tag only changes when
  * the messages do. Forgetting to bump it is invisible right up until a player
  * with the older pack opens a screen and it crashes - which is exactly what
- * happened silently at 1.0.2. Nothing checked, so this does.
+ * happened silently at 1.0.2 and again at 1.1.0. Nothing checked, so this does.
  *
  * It works from the source rather than from the bytes: every line of the
  * serialization code (anything touching the buffer, called `buf` by
@@ -52,8 +52,8 @@ class NetworkProtocolTest {
      * old entry - add one when the version moves.
      */
     private static final Map<String, String> RELEASED = Map.of(
-            // Identical on the wire to 1.0.2 (checked by diffing every
-            // serializer against the 1.0.2 tag when this test was written).
+            // Identical on the wire to 1.1.0 (checked by diffing every
+            // serializer against the v1.1.0 tag when this test was written).
             "1", "707f3b5223b94a68"
     );
 

@@ -70,12 +70,12 @@ public class ModNetworking {
      * crashed or showed garbage when opened. NetworkProtocolTest fails the
      * build when the format changes and this does not.
      *
-     * History: "1" since the start. Note it should already have moved once:
-     * 1.0.2 added the power choice to the schedule and to the autopilot
-     * screen's message, so a 1.0.1 player on a 1.0.2 server is let in and
-     * then misreads it. Checked against 1.0.2 itself, nothing on the wire
-     * has changed since, so "1" is still honestly 1.0.2's format, and a
-     * 1.0.2 pack can join anything up to here.
+     * History: "1" since the start, though it should have moved before now:
+     * 1.0.2 and 1.1.0 both changed messages (the power choice, the airport
+     * occupancy view) without bumping it, so a player on an older 1.0.x
+     * pack is let in to a 1.1.0 server and then misreads it. Checked against
+     * the v1.1.0 tag, nothing on the wire has changed since, so "1" now
+     * means the 1.1.0 format, and a 1.1.0 pack can join anything up to here.
      */
     public static final String PROTOCOL_VERSION = "1";
 

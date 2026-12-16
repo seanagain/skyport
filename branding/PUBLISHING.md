@@ -557,10 +557,11 @@ message says what to do. If you bump `PROTOCOL_VERSION`, the release is
 minor. Players with the old pack are then turned away at login with a
 message, instead of being let in and crashing when they open a screen.
 
-Protocol history: `"1"` is the 1.0.2 format, and nothing on the wire has
-changed since, so a 1.0.2 pack can join the current server. A **1.0.1** pack
-should not: 1.0.2 changed the autopilot screen's message without bumping
-the tag. Make sure nobody is still on 1.0.1.
+Protocol history: `"1"` is the 1.1.0 format, and nothing on the wire has
+changed since, so a 1.1.0 pack can join the current server. A **1.0.x**
+pack should not: 1.0.2 and 1.1.0 both changed messages without bumping the
+tag, so an older pack is let in and then misreads screens. Make sure nobody
+is still on 1.0.x.
 
 Server settings in `config/skyport-server.toml` reload **while the server
 is running** - save the file and they apply within a second or so. Anything
