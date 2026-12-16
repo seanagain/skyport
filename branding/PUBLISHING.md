@@ -270,6 +270,32 @@ that is largely how the order gets decided.
 | Loader | NeoForge |
 | Java | 21 |
 
+### Changelog for 1.1.1
+
+**Server-only update.** Install it on the server; a 1.1.0 pack keeps
+working with it unchanged. See "Server-only updates" below.
+
+> **Lighter on the server.** Aircraft did their bookkeeping once per physics
+> step rather than once per tick - twice a tick on Sable's default settings.
+> They now do it once a tick, and timers that had been running at double
+> speed (the unattended allowance, pushback and give-way timeouts) now last
+> as long as they say.
+>
+> **No more hitch at every departure.** The terrain check before take-off no
+> longer reloads the same ground from disk on every lap of a looping route.
+>
+> **Fast aircraft no longer freeze mid-flight.** The loaded area around an
+> aircraft now moves the moment it enters a new chunk, so anything faster
+> than about 30 blocks a second can't outrun it.
+>
+> **Fixed:** an aircraft that could not leave a gate (out of fuel, route
+> blocked) kept its chunks loaded until the server restarted.
+>
+> **Fixed:** opening an ATC tower could delete airports in other dimensions.
+>
+> **Fixed:** a stuck taxiing aircraft with nobody nearby now lets go of its
+> chunks and clearances until someone comes by.
+
 ### Changelog for 1.1.0
 
 > **Fixed: aircraft no longer freeze in mid-air when a world is reloaded.**
