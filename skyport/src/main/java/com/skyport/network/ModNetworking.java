@@ -52,9 +52,36 @@ import java.util.List;
 @EventBusSubscriber(modid = Skyport.MOD_ID, bus = EventBusSubscriber.Bus.MOD)
 public class ModNetworking {
 
+    /**
+     * The version of the messages a client and server exchange - not of the
+     * mod.
+     *
+     * NeoForge compares this, and only this, when a player joins: it never
+     * looks at Skyport's own version number. Equal tags let a player in, so a
+     * server can run a newer Skyport than its players have as long as nothing
+     * here changed - which is what makes a server-only update possible at
+     * all. Different tags turn the player away at the door with a message,
+     * which is the right answer when the two sides would misread each other.
+     *
+     * So the one rule: bump this whenever any message's contents change - a
+     * field added, removed or reordered, an enum gaining a constant, anything
+     * that alters the bytes on the wire. It sat at "1" while messages did
+     * change, and a mismatched player got no refusal, only a screen that
+     * crashed or showed garbage when opened. NetworkProtocolTest fails the
+     * build when the format changes and this does not.
+     *
+     * History: "1" since the start. Note it should already have moved once:
+     * 1.0.2 added the power choice to the schedule and to the autopilot
+     * screen's message, so a 1.0.1 player on a 1.0.2 server is let in and
+     * then misreads it. Checked against 1.0.2 itself, nothing on the wire
+     * has changed since, so "1" is still honestly 1.0.2's format, and a
+     * 1.0.2 pack can join anything up to here.
+     */
+    public static final String PROTOCOL_VERSION = "1";
+
     @SubscribeEvent
     static void register(RegisterPayloadHandlersEvent event) {
-        PayloadRegistrar registrar = event.registrar("1");
+        PayloadRegistrar registrar = event.registrar(PROTOCOL_VERSION);
 
         registrar.playToServer(
                 EngageAutopilotPayload.TYPE,

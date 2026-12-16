@@ -532,8 +532,43 @@ that is largely how the order gets decided.
 >
 > See the README for known limits.
 
+## Server-only updates
+
+Players' copies of Skyport do not have to match the server's version. When
+someone joins, NeoForge checks two things and nothing else: that both sides
+have the same blocks and items, and that both use the same **network
+protocol** (`PROTOCOL_VERSION` in `ModNetworking`). If neither changed, a
+newer server jar works with an older pack.
+
+**Version numbers say which kind of update a release is:**
+
+| Release | Example | What changed | Pack update? |
+| --- | --- | --- | --- |
+| Patch (third number) | 1.1.0 → 1.1.1 | Server-side only: flight behaviour, chunk loading, traffic rules, fuel, ComputerCraft functions, commands | **No.** Drop the jar in the server's mods folder and restart. |
+| Minor (second number) | 1.1.x → 1.2.0 | Anything players' games need: new or changed blocks, items, textures, screens, map drawing, or `PROTOCOL_VERSION` moved | **Yes.** Update the pack. |
+
+A screen or map change alone doesn't strictly force everyone to update: an
+old client just keeps the old look. It still counts as a minor release, so
+that "patch = server only" stays a rule you can rely on.
+
+**How you know which one you have:** `NetworkProtocolTest` fails the build
+if the messages changed and `PROTOCOL_VERSION` did not, and its failure
+message says what to do. If you bump `PROTOCOL_VERSION`, the release is
+minor. Players with the old pack are then turned away at login with a
+message, instead of being let in and crashing when they open a screen.
+
+Protocol history: `"1"` is the 1.0.2 format, and nothing on the wire has
+changed since, so a 1.0.2 pack can join the current server. A **1.0.1** pack
+should not: 1.0.2 changed the autopilot screen's message without bumping
+the tag. Make sure nobody is still on 1.0.1.
+
+Server settings in `config/skyport-server.toml` reload **while the server
+is running** - save the file and they apply within a second or so. Anything
+tunable there needs no new jar at all.
+
 ## Before publishing — check
 
+- [ ] Patch or minor? See **Server-only updates** above. If `PROTOCOL_VERSION` or any block/item changed, it is a minor release.
 - [ ] `gradle.properties` version matches the file being uploaded
 - [ ] Built from a clean tree (`./gradlew clean build`), tests green
 - [ ] The jar in `build/libs` is the one being uploaded, not a stale sibling
